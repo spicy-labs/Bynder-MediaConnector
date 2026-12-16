@@ -1,5 +1,34 @@
 import { Connector, Media } from "@chili-publish/studio-connectors";
 
+// Supported file types and how each is delivered:
+//   jpg / jpeg / png : original file (GraFx places these directly)
+//   tif / tiff       : converted to PNG by Bynder DAT (keeps transparency), for every preview and for output
+//   pdf              : DAT PNG for editor previews (transparent), original PDF for output (vector)
+// Anything else (PSD, EPS, SVG, ...) is hidden from browsing and refused on detail/download.
+const ORIGINAL_EXTENSIONS = ["jpg", "jpeg", "png"];
+const DAT_EXTENSIONS = ["tif", "tiff"];
+const PDF_EXTENSIONS = ["pdf"];
+const SUPPORTED_EXTENSIONS = [...ORIGINAL_EXTENSIONS, ...DAT_EXTENSIONS, ...PDF_EXTENSIONS];
+
+function getExtension(asset: any): string {
+    return (asset?.extension?.[0] ?? "").toString().toLowerCase();
+}
+
+function isSupportedAsset(asset: any): boolean {
+    return SUPPORTED_EXTENSIONS.includes(getExtension(asset));
+}
+
+function unsupportedAssetError(asset: any): Error {
+    const ext = getExtension(asset) || "unknown";
+    return new Error(`Unsupported file type "${ext}" for asset "${asset?.name ?? asset?.id}". Only JPG, PNG, TIFF and PDF assets are supported.`);
+}
+
+function datPngUrl(asset: any): string | null {
+    const base = (asset?.transformBaseUrl ?? "").toString();
+    if (!base) return null;
+    return `${base}${base.includes("?") ? "&" : "?"}format=png`;
+}
+
 class BynderConnector implements Media.MediaConnector {
     private runtime: Connector.ConnectorRuntimeContext;
 
@@ -56,10 +85,11 @@ class BynderConnector implements Media.MediaConnector {
     }
     if(options.pageSize==1 && !options.collection) {
       const assetId = options.filter[0]
-      const asset = await this.detail(assetId, context)
+      const res = await this.request(`https://${this.runtime.options["baseURL"]}/api/v4/media/${assetId}/`, context);
+      const raw = JSON.parse(res.text);
       return {
         pageSize: options.pageSize,
-        data: [asset],
+        data: isSupportedAsset(raw) ? [this.toMediaDetail(raw)] : [],
         links: {
           nextPage: '',
         },
@@ -89,8 +119,8 @@ class BynderConnector implements Media.MediaConnector {
         const dataFormatted= collections.map((c: any)=> ({
             id: c.id,
             name: c.name,
-            relativePath: '/',
-            extention: '',
+            relativePath: "/",
+            extention: "",
             type: 1, // type 1 for collection, 0 for asset
           }));
 
@@ -120,7 +150,7 @@ class BynderConnector implements Media.MediaConnector {
     
     const data = JSON.parse(resp.text);
 
-    const dataFormatted= data.map((d)=> ({
+    const dataFormatted= data.filter((d: any) => isSupportedAsset(d)).map((d: any)=> ({
       id: d.id,
       name: d.name,
       relativePath: '/',
@@ -133,7 +163,8 @@ class BynderConnector implements Media.MediaConnector {
       pageSize: options.pageSize,
       data: dataFormatted,
       links: {
-        nextPage: dataFormatted.length === options.pageSize ? String(pageNumber + 1) : '',
+        // Paging follows Bynder's unfiltered page, so filtered-out assets don't end paging early.
+        nextPage: data.length === options.pageSize ? String(pageNumber + 1) : '',
       },
   }
 }
@@ -142,7 +173,13 @@ class BynderConnector implements Media.MediaConnector {
         // Fetch detailed asset info including versions for dimensions
         const res = await this.request(`https://${this.runtime.options["baseURL"]}/api/v4/media/${id}/`, context);
         const asset = JSON.parse(res.text);
+        if (!isSupportedAsset(asset)) {
+            throw unsupportedAssetError(asset);
+        }
+        return this.toMediaDetail(asset);
+    }
 
+    private toMediaDetail(asset: any): Media.MediaDetail {
         const metadata: Connector.Dictionary = {
             width: asset.width.toString(),
             height: asset.height.toString(),
@@ -175,39 +212,62 @@ class BynderConnector implements Media.MediaConnector {
         context: Connector.Dictionary
         ): Promise<Connector.ArrayBufferPointer> {
 
-        //get asset details to determine the correct download URL based on previewType
-            const res = await this.request(`https://${this.runtime.options["baseURL"]}/api/v4/media/${id}/`, context);
+        // Get asset details to determine the file type and the right download URL
+        const res = await this.request(`https://${this.runtime.options["baseURL"]}/api/v4/media/${id}/`, context);
         const asset = JSON.parse(res.text);
-        let defaultUrl = "";
-        if (previewType != "thumbnail" && previewType != "mediumres") {
-            const res = await this.request(`https://${this.runtime.options["baseURL"]}/api/v4/media/${id}/download`, context);
-            const asset = JSON.parse(res.text);
-            defaultUrl = asset.s3_file;
+        if (!isSupportedAsset(asset)) {
+            throw unsupportedAssetError(asset);
         }
 
-        switch (previewType) {
-            case "thumbnail": {
-                const picture = await this.runtime.fetch(`${asset.thumbnails.thul}`, { method: "GET",
-                });
-                return picture.arrayBuffer;
-            }
-            case "mediumres": {
-                const picture = await this.runtime.fetch(`${asset.thumbnails.webimage}`, { method: "GET",
-                });
-                return picture.arrayBuffer;
-            }
-            case "highres": {
-                const picture = await this.runtime.fetch(`${defaultUrl}`, { method: "GET",
-                });
-                return picture.arrayBuffer;
-                }
-            default: {
-                const picture = await this.runtime.fetch(`${defaultUrl}`, { method: "GET",
-                });
-            return picture.arrayBuffer;
-            }
+        const url = await this.resolveDownloadUrl(id, asset, previewType, context);
+        const picture = await this.runtime.fetch(url, { method: "GET" });
+        return picture.arrayBuffer;
+    }
+
+    private async resolveDownloadUrl(
+        id: string,
+        asset: any,
+        previewType: Media.DownloadType,
+        context: Connector.Dictionary
+    ): Promise<string> {
+        const ext = getExtension(asset);
+
+        // Listing thumbnails: Bynder's own JPEG derivative for every type (small and fast).
+        if (previewType === "thumbnail") {
+            return asset.thumbnails.thul;
         }
+
+        // TIFF: never send the original (GraFx can't decode it). DAT PNG for every other type.
+        if (DAT_EXTENSIONS.includes(ext)) {
+            const dat = datPngUrl(asset);
+            if (!dat) {
+                throw new Error(`Asset "${asset.name}" is a TIFF but Bynder returned no DAT transform URL. Enable Dynamic Asset Transformation for this asset (it may need to be public).`);
+            }
+            return dat;
         }
+
+        // PDF: transparent DAT PNG for editor previews, original vector PDF for output (fullres).
+        if (PDF_EXTENSIONS.includes(ext)) {
+            if (previewType === "mediumres" || previewType === "highres") {
+                const dat = datPngUrl(asset);
+                if (dat) return dat;
+                // No DAT for this asset: fall back to Bynder's preview derivative (opaque, but it renders).
+                return asset.thumbnails.webimage;
+            }
+            return this.getOriginalUrl(id, context);
+        }
+
+        // JPG / PNG: unchanged behaviour.
+        if (previewType === "mediumres") {
+            return asset.thumbnails.webimage;
+        }
+        return this.getOriginalUrl(id, context);
+    }
+
+    private async getOriginalUrl(id: string, context: Connector.Dictionary): Promise<string> {
+        const res = await this.request(`https://${this.runtime.options["baseURL"]}/api/v4/media/${id}/download`, context);
+        return JSON.parse(res.text).s3_file;
+    }
 }
 
 export default BynderConnector;
