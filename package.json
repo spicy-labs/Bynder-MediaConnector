@@ -1,7 +1,7 @@
 {
   "name": "bynder-connector",
   "description": "",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": {
     "name": "CHILI publish",
     "email": "info@chili-publish.com",
@@ -10,7 +10,7 @@
   "config": {
     "connectorName": "Bynder",
     "type": "media",
-    "options": {"baseURL": ""},
+    "options": {"baseURL": "", "allowedFileTypes": ""},
     "mappings": {},
     "supportedAuth": ["oAuth2ClientCredentials"]
   },
