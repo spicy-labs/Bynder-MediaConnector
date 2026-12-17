@@ -1,26 +1,59 @@
 import { Connector, Media } from "@chili-publish/studio-connectors";
 
-// Supported file types and how each is delivered:
+// How each file type is delivered:
 //   jpg / jpeg / png : original file (GraFx places these directly)
 //   tif / tiff       : converted to PNG by Bynder DAT (keeps transparency), for every preview and for output
 //   pdf              : DAT PNG for editor previews (transparent), original PDF for output (vector)
-// Anything else (PSD, EPS, SVG, ...) is hidden from browsing and refused on detail/download.
 const ORIGINAL_EXTENSIONS = ["jpg", "jpeg", "png"];
 const DAT_EXTENSIONS = ["tif", "tiff"];
 const PDF_EXTENSIONS = ["pdf"];
-const SUPPORTED_EXTENSIONS = [...ORIGINAL_EXTENSIONS, ...DAT_EXTENSIONS, ...PDF_EXTENSIONS];
+
+// File types that can be listed in the "allowedFileTypes" option, and the Bynder
+// extensions each one admits. "tiff" also admits ".tif", which is how Bynder usually stores TIFFs.
+const ACCEPTED_FILE_TYPE_OPTIONS: Record<string, string[]> = {
+    jpg: ["jpg"],
+    jpeg: ["jpeg"],
+    png: ["png"],
+    tiff: ["tif", "tiff"],
+    pdf: ["pdf"],
+};
+const ALL_ACCEPTED_FILE_TYPES = Object.keys(ACCEPTED_FILE_TYPE_OPTIONS);
+
+/**
+ * Parses the "allowedFileTypes" runtime option (set in the GraFx connector settings),
+ * e.g. "jpg; PNG ;tiff", into the Bynder extensions it allows.
+ * Case and spaces are ignored, as is a leading dot (".png"). Entries that aren't accepted
+ * file types are ignored. When the option is empty or not set, every accepted type is allowed.
+ */
+function getAllowedExtensions(options: Connector.Dictionary | undefined): Set<string> {
+    const raw = (options?.["allowedFileTypes"] ?? "").toString();
+    const entries = raw
+        .split(";")
+        .map((entry) => entry.trim().toLowerCase().replace(/^\./, ""))
+        .filter((entry) => entry !== "");
+    const fileTypes = entries.length === 0 ? ALL_ACCEPTED_FILE_TYPES : entries;
+
+    const allowed = new Set<string>();
+    for (const fileType of fileTypes) {
+        for (const ext of ACCEPTED_FILE_TYPE_OPTIONS[fileType] ?? []) {
+            allowed.add(ext);
+        }
+    }
+    return allowed;
+}
 
 function getExtension(asset: any): string {
     return (asset?.extension?.[0] ?? "").toString().toLowerCase();
 }
 
-function isSupportedAsset(asset: any): boolean {
-    return SUPPORTED_EXTENSIONS.includes(getExtension(asset));
+function isAllowedAsset(asset: any, allowed: Set<string>): boolean {
+    return allowed.has(getExtension(asset));
 }
 
-function unsupportedAssetError(asset: any): Error {
+function notAllowedAssetError(asset: any, allowed: Set<string>): Error {
     const ext = getExtension(asset) || "unknown";
-    return new Error(`Unsupported file type "${ext}" for asset "${asset?.name ?? asset?.id}". Only JPG, PNG, TIFF and PDF assets are supported.`);
+    const list = allowed.size > 0 ? [...allowed].join(", ") : "none";
+    return new Error(`File type "${ext}" of asset "${asset?.name ?? asset?.id}" is not allowed by this connector. Allowed file types: ${list}.`);
 }
 
 function datPngUrl(asset: any): string | null {
@@ -79,6 +112,7 @@ class BynderConnector implements Media.MediaConnector {
     options: Connector.QueryOptions,
     context: Connector.Dictionary
   ): Promise<Media.MediaPage> {
+    const allowed = getAllowedExtensions(this.runtime.options);
     let filter = "";
     if (options.filter[0] !== "") {
       filter = options.filter[0];
@@ -89,7 +123,7 @@ class BynderConnector implements Media.MediaConnector {
       const raw = JSON.parse(res.text);
       return {
         pageSize: options.pageSize,
-        data: isSupportedAsset(raw) ? [this.toMediaDetail(raw)] : [],
+        data: isAllowedAsset(raw, allowed) ? [this.toMediaDetail(raw)] : [],
         links: {
           nextPage: '',
         },
@@ -150,7 +184,7 @@ class BynderConnector implements Media.MediaConnector {
     
     const data = JSON.parse(resp.text);
 
-    const dataFormatted= data.filter((d: any) => isSupportedAsset(d)).map((d: any)=> ({
+    const dataFormatted= data.filter((d: any) => isAllowedAsset(d, allowed)).map((d: any)=> ({
       id: d.id,
       name: d.name,
       relativePath: '/',
@@ -173,8 +207,9 @@ class BynderConnector implements Media.MediaConnector {
         // Fetch detailed asset info including versions for dimensions
         const res = await this.request(`https://${this.runtime.options["baseURL"]}/api/v4/media/${id}/`, context);
         const asset = JSON.parse(res.text);
-        if (!isSupportedAsset(asset)) {
-            throw unsupportedAssetError(asset);
+        const allowed = getAllowedExtensions(this.runtime.options);
+        if (!isAllowedAsset(asset, allowed)) {
+            throw notAllowedAssetError(asset, allowed);
         }
         return this.toMediaDetail(asset);
     }
@@ -215,8 +250,9 @@ class BynderConnector implements Media.MediaConnector {
         // Get asset details to determine the file type and the right download URL
         const res = await this.request(`https://${this.runtime.options["baseURL"]}/api/v4/media/${id}/`, context);
         const asset = JSON.parse(res.text);
-        if (!isSupportedAsset(asset)) {
-            throw unsupportedAssetError(asset);
+        const allowed = getAllowedExtensions(this.runtime.options);
+        if (!isAllowedAsset(asset, allowed)) {
+            throw notAllowedAssetError(asset, allowed);
         }
 
         const url = await this.resolveDownloadUrl(id, asset, previewType, context);
